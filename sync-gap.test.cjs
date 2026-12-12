@@ -8,12 +8,7 @@ const rows = [
 ];
 const fetched = [];
 const seenAdded = [];
-const table = {
-  getRows: async (where = {}) => rows.filter((x) => Object.entries(where).every(([k, v]) => x[k] === v)),
-  getRow: async (where) => rows.find((x) => x.id === where.id),
-  insertRow: async (row) => { const id = 10 + rows.length; rows.push({ id, ...row }); return id; },
-  updateRow: async (patch, id) => Object.assign(rows.find((x) => x.id === id), patch),
-};
+const table = require("./fausse-table.cjs").fausseTable(rows);
 class FakeImap {
   async connect() {}
   async mailboxOpen() { return { uidValidity: 1, uidNext: 4 }; }

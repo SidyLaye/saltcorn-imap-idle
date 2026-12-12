@@ -55,17 +55,45 @@ const addrList = (x) => {
   return "";
 };
 
-const uidState = async (cfg) => {
-  const table = Table.findOne({ name: cfg.table_dest });
-  if (!table) throw new Error(`table destination introuvable : ${cfg.table_dest}`);
-  const rows = await table.getRows({});
-  let max = 0;
-  const known = new Set();
-  for (const r of rows) {
-    const n = Number(r[cfg.f_uid || "uid"]);
-    if (Number.isFinite(n) && n > 0) { known.add(n); if (n > max) max = n; }
-  }
-  return { max, known };
+/* ──────────────────────────────────────────────────────────────────────────
+ * Lectures légères de la table des mails.
+ *
+ * Panne du 10/12/2026 : la relève relisait TOUTE la table, texte des mails
+ * compris (27 000 mails, 1,2 milliard de caractères), jusqu'à trois fois par
+ * relève. La mémoire de Saltcorn dépassait son plafond et l'application
+ * redémarrait. Règles depuis :
+ *  - une lecture en lot ne demande que de petites colonnes (id, uid, issue),
+ *    jamais le texte ; le texte se lit mail par mail, par son id ;
+ *  - on ne change pas ce qui est pris (Sidy, 10/12/2026) : la relève traite
+ *    exactement les mêmes mails qu'avant, quel que soit leur âge.
+ * ────────────────────────────────────────────────────────────────────────── */
+const LOT_IN = 1000;
+
+// Le plus grand numéro IMAP rangé, sur toute la table (une seule ligne lue).
+const uidMax = async (cfg, table) => {
+  const champ = cfg.f_uid || "uid";
+  const dernier = (await table.getRows(
+    { [champ]: { gt: 0 } },
+    { fields: [champ], orderBy: champ, orderDesc: true, limit: 1 }
+  ))[0];
+  const n = Number(dernier && dernier[champ]);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
+// Lignes (colonnes demandées seulement) dont le numéro IMAP est dans la liste.
+const lignesParUid = async (cfg, table, uids, colonnes) => {
+  const champ = cfg.f_uid || "uid";
+  const liste = Array.from(new Set((uids || []).map(Number).filter((n) => Number.isFinite(n) && n > 0)));
+  const lignes = [];
+  for (let i = 0; i < liste.length; i += LOT_IN)
+    lignes.push(...await table.getRows({ [champ]: { in: liste.slice(i, i + LOT_IN) } }, { fields: colonnes }));
+  return lignes;
+};
+
+// Parmi ces numéros IMAP, ceux qui sont déjà rangés dans la table.
+const uidsConnus = async (cfg, table, uids) => {
+  const champ = cfg.f_uid || "uid";
+  return new Set((await lignesParUid(cfg, table, uids, [champ])).map((r) => Number(r[champ])));
 };
 
 const mailboxKey = (cfg, tenant) => `${tenant || "default"}|${cfg.host}|${cfg.username}|${cfg.folder || "INBOX"}`;
@@ -220,14 +248,13 @@ const markStoredTerminalUnread = async (cfg, table, client, reason) => {
   const unread = await unreadUidsSafe(client, reason);
   if (!unread.length) return 0;
 
-  const unreadSet = new Set(unread.map(Number));
   const uidField = cfg.f_uid || "uid";
-  const rows = await table.getRows({});
+  const rows = await lignesParUid(cfg, table, unread, ["id", uidField]);
   const toMark = new Set();
 
   for (const row of rows) {
     const uid = Number(row[uidField]);
-    if (!Number.isFinite(uid) || uid <= 0 || !unreadSet.has(uid)) continue;
+    if (!Number.isFinite(uid) || uid <= 0) continue;
     if (await terminalInfo(row)) toMark.add(uid);
   }
 
@@ -272,7 +299,8 @@ const runSyncCore = async (cfg, onMessage, tenant) => {
     const validityChanged = !!previousValidity && !!validity && previousValidity !== validity;
     if (validity) G.uidValidity.set(key, validity);
 
-    const state = validityChanged ? { max: 0, known: new Set() } : await uidState(cfg);
+    // known = numéros rangés pendant cette relève ou reconnus déjà rangés.
+    const state = { max: validityChanged ? 0 : await uidMax(cfg, table), known: new Set() };
     let cursor = state.max;
     const uidNext = Number(box.uidNext || client.mailbox?.uidNext || 0);
 
@@ -305,9 +333,12 @@ const runSyncCore = async (cfg, onMessage, tenant) => {
     if (!validityChanged && cursor > 0) {
       try {
         const recent = await client.search({ since: new Date(Date.now() - 48 * 3600 * 1000) }, { uid: true });
-        const gaps = (Array.isArray(recent) ? recent : []).map(Number)
-          .filter((uid) => Number.isFinite(uid) && uid > 0 && uid <= cursor && !state.known.has(uid))
-          .sort((a, b) => a - b);
+        const anciens = (Array.isArray(recent) ? recent : []).map(Number)
+          .filter((uid) => Number.isFinite(uid) && uid > 0 && uid <= cursor);
+        // Vérification exacte, numéro par numéro, sans limite de date : un numéro
+        // déjà rangé ne doit jamais être relu (sinon doublons et nouveaux envois).
+        for (const uid of await uidsConnus(cfg, table, anciens)) state.known.add(uid);
+        const gaps = anciens.filter((uid) => !state.known.has(uid)).sort((a, b) => a - b);
         for (let i = 0; i < gaps.length; i += FETCH_BATCH) {
           for await (const message of client.fetch(gaps.slice(i, i + FETCH_BATCH).join(","),
             { uid: true, source: true, envelope: true, internalDate: true }, { uid: true }))
@@ -343,7 +374,8 @@ const runSyncCore = async (cfg, onMessage, tenant) => {
     // Point essentiel : le max UID sert uniquement à l'INGESTION IMAP.
     // Le succès du workflow est suivi séparément avec email_brut.issue.
     // Une exception du workflow ne peut donc plus faire disparaître un mail.
-    const rows = await table.getRows({});
+    // Toutes les lignes, comme avant, mais seulement deux petites colonnes.
+    const rows = await table.getRows({}, { fields: ["id", "issue"] });
     const enAttente = rows
       .filter((r) => {
         const issue = String(r.issue || "").trim().toUpperCase();
@@ -360,8 +392,11 @@ const runSyncCore = async (cfg, onMessage, tenant) => {
       [...enAttente.slice(start, start + PENDING_BATCH),
         ...enAttente.slice(0, Math.max(0, PENDING_BATCH - (enAttente.length - start)))];
 
-    for (const r of candidats) {
-      G.pendingCursor.set(pendingKey, Number(r.id));
+    for (const c of candidats) {
+      G.pendingCursor.set(pendingKey, Number(c.id));
+      // Le texte du mail n'est lu qu'ici, pour les quelques mails rejoués.
+      const r = await table.getRow({ id: c.id });
+      if (!r) continue;
       if (await emitOnce(cfg, tenant, r, onMessage, "rejeu pending")) {
         replayed++;
         marked_read += await markRowSeenIfTerminal(cfg, table, client, r, "rejeu pending abouti");
@@ -490,16 +525,13 @@ const closeMailboxSafe = async (client) => {
 };
 
 const nextNegativeUid = async (table, cfg) => {
-  const rows = await table.getRows({});
-  let min = 0;
   const field = cfg.f_uid || "uid";
-
-  for (const r of rows) {
-    const n = Number(r[field]);
-    if (Number.isFinite(n) && n < min) min = n;
-  }
-
-  return min - 1;
+  const plusBas = (await table.getRows(
+    { [field]: { lt: 0 } },
+    { fields: [field], orderBy: field, limit: 1 }
+  ))[0];
+  const n = Number(plusBas && plusBas[field]);
+  return (Number.isFinite(n) && n < 0 ? n : 0) - 1;
 };
 
 const historicalRow = async (cfg, message, localUid) => {
@@ -796,4 +828,5 @@ module.exports = {
   markSeenBatchSafe,
   leadsTerminalInfo,
   terminalInfo,
+  nextNegativeUid,
 };

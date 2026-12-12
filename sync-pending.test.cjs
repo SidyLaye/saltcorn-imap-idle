@@ -2,12 +2,10 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const Module = require("node:module");
 
-const rows = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, uid: i + 1, issue: null }));
-const table = {
-  getRows: async (where = {}) => rows.filter((r) => Object.entries(where).every(([k, v]) => r[k] === v)),
-  getRow: async ({ id }) => rows.find((r) => r.id === id),
-  updateRow: async (patch, id) => Object.assign(rows.find((r) => r.id === id), patch),
-};
+const { fausseTable } = require("./fausse-table.cjs");
+
+const rows = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, uid: i + 1, issue: null, date_envoi: new Date() }));
+const table = fausseTable(rows);
 class FakeImap {
   async connect() {}
   async mailboxOpen() { return { uidValidity: 1, uidNext: 41 }; }
